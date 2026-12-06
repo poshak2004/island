@@ -28,6 +28,9 @@ final class IslandSurfaceView: NSView {
     enum Motion { case open, close, morph, none }
 
     let contentHost: NSView
+    /// Clips the content to the Island's body. Separate from `contentHost` so the content can scale
+    /// with the shape while the clip stays exactly the shape.
+    private let contentClip = FlippedView()
     private let backgroundContainer = FlippedView()
     private let glassView: NSView
     private let tintLayer = CALayer()
@@ -79,8 +82,10 @@ final class IslandSurfaceView: NSView {
         layer?.addSublayer(edgeLayer)
 
         contentHost.wantsLayer = true
-        contentHost.layer?.mask = contentMask
-        addSubview(contentHost)
+        contentClip.wantsLayer = true
+        contentClip.layer?.mask = contentMask
+        contentClip.addSubview(contentHost)
+        addSubview(contentClip)
         for l in [backgroundMask, contentMask, edgeLayer] { l.actions = Self.noImplicitActions }
         tintLayer.actions = Self.noImplicitActions
     }
@@ -91,7 +96,8 @@ final class IslandSurfaceView: NSView {
 
     override func layout() {
         super.layout()
-        for v in [backgroundContainer, glassView, contentHost] { v.frame = bounds }
+        for v in [backgroundContainer, glassView, contentClip] { v.frame = bounds }
+        contentHost.frame = contentClip.bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tintLayer.frame = bounds
@@ -133,7 +139,12 @@ final class IslandSurfaceView: NSView {
         animate(glassView.layer, "opacity", to: glassOpacity, with: shade)
         updateGlassHidden(visible: glassOpacity > 0, after: fade?.duration ?? 0)
         animate(edgeLayer, "opacity", to: edgeOpacity, with: shade)
-        if motion == .open || motion == .close { fadeInContent(opening: motion == .open) }
+        if motion == .open {
+            fadeInContent() // closing: the leaving content fades itself (SwiftUI)
+            if let morph, let previous { scaleContent(with: morph, from: previous, to: g, opening: true) }
+        } else if motion == .close, let morph, let previous {
+            scaleContent(with: morph, from: previous, to: g, opening: false)
+        }
     }
 
     /// A copy of `template` whose initial velocity continues the morph already on screen, so
@@ -180,14 +191,43 @@ final class IslandSurfaceView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    /// The content grows *with* the shape — the very same spring, in the render server — from the compact
+    /// width up to full size, anchored at the notch, like the iPhone's island. (Content revealed by a
+    /// growing clip looked pinned to the screen; content on its own spring drifted against the shape.)
+    private func scaleContent(with template: CASpringAnimation, from previous: Geometry, to g: Geometry, opening: Bool) {
+        guard let layer = contentHost.layer, g.width > 0, previous.width > 0 else { return }
+        // Opening grows from the compact width to full; closing shrinks the leaving content with the shape.
+        let ratio = opening ? previous.width / g.width : g.width / previous.width
+        let small = max(Self.minimumContentScale, min(1, ratio))
+        guard small < 0.98 else { return }
+        let cx = bounds.midX + (opening ? g.offsetX : previous.offsetX)
+        func scaled(_ s: CGFloat) -> CATransform3D {
+            var t = CATransform3DMakeTranslation(cx, 0, 0)
+            t = CATransform3DScale(t, s, s, 1)
+            return CATransform3DTranslate(t, -cx, 0, 0)
+        }
+        let a = template.copy() as! CASpringAnimation
+        a.keyPath = "transform"
+        a.fromValue = NSValue(caTransform3D: opening ? scaled(small) : CATransform3DIdentity)
+        a.toValue = NSValue(caTransform3D: opening ? CATransform3DIdentity : scaled(small))
+        if !opening {
+            // Ends while the content is invisible (it has faded); the compact content arrives after.
+            a.duration = Self.closeScaleDuration
+        }
+        layer.transform = CATransform3DIdentity
+        layer.add(a, forKey: "contentScale")
+    }
+
+    private static let minimumContentScale: CGFloat = 0.5
+    static let closeScaleDuration: CFTimeInterval = 0.34
+
     /// The content arrives with a fade timed to the shape, in the render server alongside the outline.
-    private func fadeInContent(opening: Bool) {
+    private func fadeInContent() {
         guard let layer = contentHost.layer else { return }
         let a = CABasicAnimation(keyPath: "opacity")
         a.fromValue = 0
         a.toValue = 1
-        a.duration = (opening ? 0.26 : 0.18) / max(0.5, min(2, speed))
-        a.beginTime = CACurrentMediaTime() + (opening ? 0.05 : 0.08) // a beat for the glass to grow first
+        a.duration = 0.18 / max(0.5, min(2, speed)) // starts at once: the shape is never an empty shell
         a.fillMode = .backwards
         a.timingFunction = CAMediaTimingFunction(name: .easeOut)
         a.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)

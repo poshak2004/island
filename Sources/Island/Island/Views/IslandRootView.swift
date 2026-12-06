@@ -58,7 +58,7 @@ struct IslandRootView: View {
                                                         minimals: min(model.secondaries.count, IslandMetrics.maxMinimals)))
                     .id("compact-\(primary.id)")
                     .environment(\.islandContentActive, compactShown)
-                    .layer(shown: compactShown, reduceMotion: reduce)
+                    .layer(shown: compactShown, reduceMotion: reduce, arrival: LayerTiming.compactArrival, leaving: nil)
             }
             ExpandedLayout(model: model, metrics: metrics)
                 .frame(width: metrics.expandedWidth(model.expandedStyle))
@@ -73,14 +73,22 @@ struct IslandRootView: View {
     }
 }
 
+private enum LayerTiming {
+    static let leaveFade: Double = 0.22
+    /// Compact content appears as the shape reaches compact size, not while the open view still shows.
+    static let compactArrival: Animation = .easeOut(duration: 0.14).delay(0.26)
+}
+
 private extension View {
     /// Crossfade a mounted layer on the shared content springs: leaving is quick, arriving follows.
-    func layer(shown: Bool, reduceMotion: Bool) -> some View {
+    func layer(shown: Bool, reduceMotion: Bool, arrival: Animation? = nil,
+               leaving: Animation? = .easeOut(duration: LayerTiming.leaveFade)) -> some View {
         self
-            // Swapped instantly here; the fade itself runs in the render server with the outline
-            // (IslandSurfaceView), so the main thread does no per-frame work while the Island morphs.
+            // Arriving content appears at once (the render server fades it in with the outline). Leaving
+            // content fades out briefly while the shape shrinks: without this, an empty glass shell
+            // shrank into the notch, which looked like a shadow collapsing.
             .opacity(shown ? 1 : 0)
-            .animation(nil, value: shown)
+            .animation(shown ? arrival : leaving, value: shown)
             .allowsHitTesting(shown)
             .accessibilityHidden(!shown)
     }

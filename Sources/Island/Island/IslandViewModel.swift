@@ -128,8 +128,9 @@ final class IslandViewModel {
     }
 
     static let highContrastGlassCap: CGFloat = 0.4
-    /// Full glass leaves 1 − 0.65 = 35% dimming: Apple's figure for clear glass over bright content.
-    static let clearGlassDimRange: CGFloat = 0.65
+    /// Full glass leaves 1 − 0.5 = 50% dimming: still clear, but it stays dark over white pages instead
+    /// of turning light grey (which read as a shadow moving with the shape).
+    static let clearGlassDimRange: CGFloat = 0.5
 
     var morphAnimation: Animation { IslandAnimation.morph(reduceMotion: reduceMotion, speed: settings.animationSpeed) }
 

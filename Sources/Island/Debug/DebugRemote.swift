@@ -2,6 +2,7 @@
 import AppKit
 import IslandCore
 import SwiftUI
+import ScreenCaptureKit
 
 /// DEBUG builds only: lets scripts drive the Island for visual QA, e.g.
 /// `scripts/island-debug.sh expand`. Not compiled into release builds.
@@ -63,6 +64,8 @@ final class DebugRemote {
                 case "settings": env.commands.perform(.openSettings)
                 case "snapsettings": SettingsSnapshotter.renderAll(env: env)
                 case "samplemorph": MorphSampler.run(env: env)
+                case "captureframes": FrameCapture.run(env: env)
+                case "requestcapture": _ = CGRequestScreenCaptureAccess() // adds Island to the Screen Recording list
                 case let c where c.hasPrefix("snapwindow:"):
                     SettingsSnapshotter.renderWindow(env: env, paneName: String(c.dropFirst("snapwindow:".count)))
                 case let c where c.hasPrefix("snapisland:"):
@@ -237,6 +240,58 @@ enum MorphSampler {
             timer.invalidate()
             try? lines.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
         }
+    }
+}
+
+/// DEBUG: screenshots of the Island's own window (composited: glass, shadows and all) through an open
+/// and a close, via ScreenCaptureKit, so motion artefacts can be seen frame by frame.
+@MainActor
+enum FrameCapture {
+    static let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/island-qa/frames", isDirectory: true)
+
+    static func run(env: AppEnvironment) {
+        try? FileManager.default.removeItem(at: directory)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let windowID = CGWindowID(env.window.panel.windowNumber)
+        Task { @MainActor in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let window = content.windows.first(where: { $0.windowID == windowID }),
+                      let display = content.displays.first(where: { $0.frame.intersects(window.frame) }) else {
+                    return note("Island window not found in shareable content")
+                }
+                // Capture the display region under the Island (so the backdrop the glass shows is included).
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let config = SCStreamConfiguration()
+                let scale = CGFloat(filter.pointPixelScale)
+                let rect = CGRect(x: window.frame.minX - display.frame.minX, y: window.frame.minY - display.frame.minY,
+                                  width: window.frame.width, height: min(window.frame.height, 260))
+                config.sourceRect = rect
+                config.width = Int(rect.width * scale)
+                config.height = Int(rect.height * scale)
+                config.showsCursor = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { env.island.expand() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) { env.island.collapse() }
+                let start = Date()
+                var i = 0
+                while Date().timeIntervalSince(start) < 2.4 {
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                    let t = Date().timeIntervalSince(start)
+                    let rep = NSBitmapImageRep(cgImage: image)
+                    try rep.representation(using: .png, properties: [:])?
+                        .write(to: directory.appendingPathComponent(String(format: "f%03d-%.3f.png", i, t)))
+                    i += 1
+                }
+                note("captured \(i) frames")
+            } catch {
+                note("capture failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func note(_ s: String) {
+        try? s.write(to: directory.appendingPathComponent("result.txt"), atomically: true, encoding: .utf8)
     }
 }
 
