@@ -19,6 +19,8 @@ final class IslandSurfaceView: NSView {
         var offsetX: CGFloat
         var glass: CGFloat          // 0 = solid black, 1 = full glass
         var clearGlass: Bool
+        /// Black layer between the glass and the content: 1 = solid, ~0.35 = Apple's clear-glass dim.
+        var dimming: CGFloat
         var visible: Bool
         var highContrast: Bool
     }
@@ -26,6 +28,9 @@ final class IslandSurfaceView: NSView {
     enum Motion { case open, close, morph, none }
 
     let contentHost: NSView
+    /// Clips the content to the Island's body. Separate from `contentHost` so the content can scale
+    /// with the shape while the clip stays exactly the shape.
+    private let contentClip = FlippedView()
     private let backgroundContainer = FlippedView()
     private let glassView: NSView
     private let tintLayer = CALayer()
@@ -77,8 +82,10 @@ final class IslandSurfaceView: NSView {
         layer?.addSublayer(edgeLayer)
 
         contentHost.wantsLayer = true
-        contentHost.layer?.mask = contentMask
-        addSubview(contentHost)
+        contentClip.wantsLayer = true
+        contentClip.layer?.mask = contentMask
+        contentClip.addSubview(contentHost)
+        addSubview(contentClip)
         for l in [backgroundMask, contentMask, edgeLayer] { l.actions = Self.noImplicitActions }
         tintLayer.actions = Self.noImplicitActions
     }
@@ -89,7 +96,8 @@ final class IslandSurfaceView: NSView {
 
     override func layout() {
         super.layout()
-        for v in [backgroundContainer, glassView, contentHost] { v.frame = bounds }
+        for v in [backgroundContainer, glassView, contentClip] { v.frame = bounds }
+        contentHost.frame = contentClip.bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tintLayer.frame = bounds
@@ -107,7 +115,7 @@ final class IslandSurfaceView: NSView {
         let canvas = CGRect(origin: .zero, size: bounds.size)
         let outline = shape(g, ears: true).path(in: canvas).cgPath
         let clip = shape(g, ears: false).path(in: canvas).cgPath
-        let tint: Float = g.visible ? Float(g.clearGlass ? 0.42 - g.glass * 0.2 : 1 - g.glass * 0.45) : 0
+        let tint: Float = g.visible ? Float(g.dimming) : 0
         let glassOpacity: Float = g.visible ? Float(min(1, g.glass * 1.6)) : 0
         let edgeOpacity: Float = g.visible ? Float(g.highContrast ? 1 : (g.glass > 0.001 ? 1 : 0)) : 0
         edgeLayer.strokeColor = g.highContrast ? NSColor.white.withAlphaComponent(0.85).cgColor : NSColor.white.withAlphaComponent(0.14 * g.glass).cgColor
@@ -124,10 +132,19 @@ final class IslandSurfaceView: NSView {
         animate(backgroundMask, "path", to: outline, with: morph)
         animate(edgeLayer, "path", to: outline, with: morph)
         animate(contentMask, "path", to: clip, with: morph)
-        animate(tintLayer, "opacity", to: tint, with: fade)
-        animate(glassView.layer, "opacity", to: glassOpacity, with: fade)
+        // Shading never bounces: an overshooting spring on the dimming/glass opacity made a dark band
+        // pulse across the Island while it moved. Same timing as the shape, critically damped.
+        let shade = fade.map(Self.critical)
+        animate(tintLayer, "opacity", to: tint, with: shade)
+        animate(glassView.layer, "opacity", to: glassOpacity, with: shade)
         updateGlassHidden(visible: glassOpacity > 0, after: fade?.duration ?? 0)
-        animate(edgeLayer, "opacity", to: edgeOpacity, with: fade)
+        animate(edgeLayer, "opacity", to: edgeOpacity, with: shade)
+        if motion == .open {
+            fadeInContent() // closing: the leaving content fades itself (SwiftUI)
+            if let morph, let previous { scaleContent(with: morph, from: previous, to: g, opening: true) }
+        } else if motion == .close, let morph, let previous {
+            scaleContent(with: morph, from: previous, to: g, opening: false)
+        }
     }
 
     /// A copy of `template` whose initial velocity continues the morph already on screen, so
@@ -174,6 +191,49 @@ final class IslandSurfaceView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    /// The content grows *with* the shape — the very same spring, in the render server — from the compact
+    /// width up to full size, anchored at the notch, like the iPhone's island. (Content revealed by a
+    /// growing clip looked pinned to the screen; content on its own spring drifted against the shape.)
+    private func scaleContent(with template: CASpringAnimation, from previous: Geometry, to g: Geometry, opening: Bool) {
+        guard let layer = contentHost.layer, g.width > 0, previous.width > 0 else { return }
+        // Opening grows from the compact width to full; closing shrinks the leaving content with the shape.
+        let ratio = opening ? previous.width / g.width : g.width / previous.width
+        let small = max(Self.minimumContentScale, min(1, ratio))
+        guard small < 0.98 else { return }
+        let cx = bounds.midX + (opening ? g.offsetX : previous.offsetX)
+        func scaled(_ s: CGFloat) -> CATransform3D {
+            var t = CATransform3DMakeTranslation(cx, 0, 0)
+            t = CATransform3DScale(t, s, s, 1)
+            return CATransform3DTranslate(t, -cx, 0, 0)
+        }
+        let a = template.copy() as! CASpringAnimation
+        a.keyPath = "transform"
+        a.fromValue = NSValue(caTransform3D: opening ? scaled(small) : CATransform3DIdentity)
+        a.toValue = NSValue(caTransform3D: opening ? CATransform3DIdentity : scaled(small))
+        if !opening {
+            // Ends while the content is invisible (it has faded); the compact content arrives after.
+            a.duration = Self.closeScaleDuration
+        }
+        layer.transform = CATransform3DIdentity
+        layer.add(a, forKey: "contentScale")
+    }
+
+    private static let minimumContentScale: CGFloat = 0.5
+    static let closeScaleDuration: CFTimeInterval = 0.34
+
+    /// The content arrives with a fade timed to the shape, in the render server alongside the outline.
+    private func fadeInContent() {
+        guard let layer = contentHost.layer else { return }
+        let a = CABasicAnimation(keyPath: "opacity")
+        a.fromValue = 0
+        a.toValue = 1
+        a.duration = 0.18 / max(0.5, min(2, speed)) // starts at once: the shape is never an empty shell
+        a.fillMode = .backwards
+        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        layer.add(a, forKey: "contentFade")
+    }
+
     /// Keeps a near-zero remaining distance from turning a modest speed into a violent kick.
     private static let maxRetargetVelocity: Double = 8
 
@@ -193,6 +253,15 @@ final class IslandSurfaceView: NSView {
         a.fromValue = from
         a.toValue = value
         layer.add(a, forKey: key)
+    }
+
+    /// The same response as `template`, with no overshoot (damping ratio 1).
+    private static func critical(_ template: CASpringAnimation) -> CASpringAnimation {
+        let a = template.copy() as! CASpringAnimation
+        a.damping = 2 * (a.stiffness * a.mass).squareRoot()
+        a.initialVelocity = 0
+        a.duration = a.settlingDuration
+        return a
     }
 
     private func spring(for motion: Motion) -> CASpringAnimation {
@@ -216,8 +285,19 @@ final class IslandSurfaceView: NSView {
         a.duration = a.settlingDuration
         a.fillMode = .backwards
         a.isRemovedOnCompletion = true
+        // Run at the display's full rate (120 Hz on ProMotion). Left to the default, the outline could
+        // step at 60 fps beside smoother content — the jitter people noticed.
+        a.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         return a
     }
+
+    #if DEBUG
+    /// QA: the outline's on-screen (presentation) size right now, to measure motion smoothness.
+    var presentedDimming: Float { tintLayer.presentation()?.opacity ?? tintLayer.opacity }
+    var presentedOutlineSize: CGSize? {
+        (backgroundMask.presentation()?.path ?? backgroundMask.path)?.boundingBoxOfPath.size
+    }
+    #endif
 
     private static let noImplicitActions: [String: CAAction] = [
         "path": NSNull(), "opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
